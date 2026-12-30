@@ -24,8 +24,10 @@ export(ticks2datetime)
 export(unzip.gt3x)
 export(unzip_single_gt3x)
 importFrom(Rcpp,sourceCpp)
-importFrom(utils,download.file)
-importFrom(utils,head)
-importFrom(utils,str)
-importFrom(utils,unzip)
-useDynLib(read.gt3x)
+importFrom(utils,
+  download.file,
+  head,
+  str,
+  unzip
+)
+useDynLib(read.gt3x, .registration = TRUE)

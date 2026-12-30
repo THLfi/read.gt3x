@@ -86,7 +86,9 @@ static const R_CallMethodDef CallEntries[] = {
     {NULL, NULL, 0}
 };
 
+void read_gt3x_force_symbols(DllInfo *dll);
 RcppExport void R_init_read_gt3x(DllInfo *dll) {
     R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
+    read_gt3x_force_symbols(dll);
 }

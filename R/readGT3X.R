@@ -1,4 +1,4 @@
-#' @useDynLib read.gt3x
+#' @useDynLib read.gt3x, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
 NULL
 

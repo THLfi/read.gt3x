@@ -1,7 +1,7 @@
 Package: read.gt3x
 Type: Package
 Title: Parse 'ActiGraph' 'GT3X'/'GT3X+' 'Accelerometer' Data
-Version: 1.4.0
+Version: 1.4.1
 Authors@R: 
     c(person(given = "Tuomo",
              family = "Susi",
@@ -45,4 +45,4 @@ Suggests:
     lubridate,
     zip
 VignetteBuilder: knitr
-Config/roxygen2/version: 8.0.0
+Config/roxygen2/version: 8.1.1
