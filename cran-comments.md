@@ -15,20 +15,40 @@ registered symbol only.
 
 The release also includes the accumulated changes since 1.2.0; see NEWS.md.
 
-## Maintainer email change
+## Maintainer name and email change
 
-old: tuomo.a.nieminen@gmail.com
-new: tuomo.a.susi@gmail.com
+The maintainer is the same person; only the name and email address have
+changed:
+
+old: Tuomo Nieminen <tuomo.a.nieminen@gmail.com>
+new: Tuomo Susi <tuomo.a.susi@gmail.com>
 
 The reason for the change is that my last name has changed from Nieminen to
 Susi and my primary email has changed accordingly.
+
+This was requested by email beforehand (subject "author email change in
+read.gt3x R pkg"), and Uwe Ligges replied asking us to submit a new version
+with an increased version number and updated maintainer information after the
+CRAN break. This submission does that: the DESCRIPTION now lists Tuomo Susi
+<tuomo.a.susi@gmail.com> as maintainer, and the version is increased to 1.4.1.
 
 ## R CMD check results
 
 0 errors | 0 warnings | 0 notes
 
-(The only local NOTE is "unable to verify current time", from the check
-machine's clock, not from the package.)
+Checked with R-devel (2026-12-29 r91195) under `--as-cran`, where the check
+that produced the NOTE now reports:
+
+```
+* checking native routine registration ... OK
+Status: OK
+```
+
+Also checked on R release and oldrel on Linux, macOS and Windows, and on
+Windows with R 4.1.
+
+(The only NOTE seen locally is "unable to verify current time", from the
+local machine's clock, not from the package.)
 
 ## revdepcheck results
 
