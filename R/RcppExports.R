@@ -2,7 +2,7 @@
 # Generator token: 10BE3573-1514-4C36-9D1C-5A225CD40393
 
 activityAsDataFrame <- function(m, time_index, start_time, divider) {
-    .Call('_read_gt3x_activityAsDataFrame', PACKAGE = 'read.gt3x', m, time_index, start_time, divider)
+    .Call(`_read_gt3x_activityAsDataFrame`, m, time_index, start_time, divider)
 }
 
 #' Parse activity samples from a GT3X file
@@ -26,7 +26,7 @@ activityAsDataFrame <- function(m, time_index, start_time, divider) {
 #' "time_index", "missingness", "start_time_log", "sample_rate", "impute_zeroes".
 #'
 parseGT3X <- function(filename, max_samples, scale_factor, sample_rate, start_time, batch_begin = 0L, batch_end = 0L, verbose = FALSE, debug = FALSE, impute_zeroes = FALSE, digits = 3L) {
-    .Call('_read_gt3x_parseGT3X', PACKAGE = 'read.gt3x', filename, max_samples, scale_factor, sample_rate, start_time, batch_begin, batch_end, verbose, debug, impute_zeroes, digits)
+    .Call(`_read_gt3x_parseGT3X`, filename, max_samples, scale_factor, sample_rate, start_time, batch_begin, batch_end, verbose, debug, impute_zeroes, digits)
 }
 
 #' Parse activity samples from a NHANES-GT3X file
@@ -49,7 +49,7 @@ parseGT3X <- function(filename, max_samples, scale_factor, sample_rate, start_ti
 #' starting from 00:00:00 1970-01-01 UTC (UNIX time)
 #'
 parseActivityBin <- function(filename, max_samples, scale_factor, sample_rate, verbose = FALSE, debug = FALSE, digits = 3L) {
-    .Call('_read_gt3x_parseActivityBin', PACKAGE = 'read.gt3x', filename, max_samples, scale_factor, sample_rate, verbose, debug, digits)
+    .Call(`_read_gt3x_parseActivityBin`, filename, max_samples, scale_factor, sample_rate, verbose, debug, digits)
 }
 
 #' Parse activity samples from a GT3X file
@@ -65,6 +65,6 @@ parseActivityBin <- function(filename, max_samples, scale_factor, sample_rate, v
 #' Returns a vector with max_samples elements
 #'
 parseLuxBin <- function(filename, max_samples, scale_factor, max_value, verbose = FALSE) {
-    .Call('_read_gt3x_parseLuxBin', PACKAGE = 'read.gt3x', filename, max_samples, scale_factor, max_value, verbose)
+    .Call(`_read_gt3x_parseLuxBin`, filename, max_samples, scale_factor, max_value, verbose)
 }
 

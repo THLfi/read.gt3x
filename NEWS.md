@@ -1,3 +1,11 @@
+# read.gt3x 1.4.1
+
+* Registered the native routines by symbol: `useDynLib()` now uses
+  `.registration = TRUE` and `R_forceSymbols(dll, TRUE)` is called from
+  package initialization (`src/init.cpp`). This fixes the R-devel
+  'native routine registration' check NOTE
+  ("Please ensure forceSymbols = TRUE in 'read.gt3x.so'").
+
 # read.gt3x 1.4.0
 
 * Fixed `get_features()` using 5 feature bits for 6 feature names, which
