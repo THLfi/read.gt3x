@@ -4,7 +4,7 @@ Title: Parse 'ActiGraph' 'GT3X'/'GT3X+' 'Accelerometer' Data
 Version: 1.4.0
 Authors@R: 
     c(person(given = "Tuomo",
-             family = "Nieminen",
+             family = "Susi",
              role = c("aut", "cre"),
              email = "tuomo.a.susi@gmail.com"),
       person(given = "John",
