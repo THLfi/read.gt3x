@@ -32,9 +32,8 @@ machine's clock, not from the package.)
 
 ## revdepcheck results
 
-We checked 3 reverse dependencies, comparing R CMD check results across CRAN
+We checked 5 reverse dependencies, comparing R CMD check results across CRAN
 and dev versions of this package.
 
  * We saw 0 new problems
- * We failed to check 1 package (agcounts, which fails to install for reasons
-   unrelated to this package, both with the CRAN and the dev version)
+ * We failed to check 0 packages
