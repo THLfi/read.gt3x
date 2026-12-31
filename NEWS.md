@@ -1,3 +1,19 @@
+# read.gt3x 1.5.0
+
+* Fixed undefined behaviour in the GT3X parser's imputation path. The gap
+  between an activity record's payload timestamp and the expected one was
+  computed as `(int)(payload_start - expected_payload_start)`. Both operands
+  are `uint32_t`, so a timestamp running *backwards* wrapped to a large
+  positive difference instead of a negative one, and the subsequent
+  `payload_timediff * sample_rate` overflowed `int` (signed overflow, which
+  UBSAN flags). The difference is now computed in signed 64-bit, so a
+  backwards timestamp is recognised and warned about rather than silently
+  skipped, and the implied number of imputed samples is checked in 64-bit
+  against the space actually left in the output matrix.
+* The parser warnings for these cases now report `payload_start`,
+  `expected_payload_start`, `payload_timediff`, `sample_rate` and the
+  remaining capacity, instead of only a post-overflow `n_missing`.
+
 # read.gt3x 1.4.1
 
 * Registered the native routines by symbol: `useDynLib()` now uses
