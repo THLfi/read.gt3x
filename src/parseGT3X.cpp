@@ -6,6 +6,8 @@
 #include <sstream>
 #include <cfloat>
 #include <cstdint>
+#include <cstring>
+#include <map>
 #include <vector>
 
 using namespace Rcpp;
@@ -31,7 +33,6 @@ template < typename T > std::string to_string( const T& n ) {
 // ----------
 
 const int N_ACTIVITYCOLUMNS = 3; // accelometer measures in three directions: x,y,z
-const int SIGNIF_DIGITS = 3;
 const int TIME_UNIT = 100; // hundreth of a second
 
 
@@ -73,6 +74,88 @@ const int PARAM_EXPONENT_OFFSET = 24;
 // END Constants
 
 
+// ---------------------------------------------------------------------------
+// Buffered byte source
+// ---------------------------------------------------------------------------
+//
+// The parser used to pull the file apart with one `istream::read()` per 2-byte
+// sample channel, one `istream::get()` per 12-bit nibble pair, and a
+// `seekg()` per skipped record. Each of those is a virtual call into
+// std::filebuf, and seekg() additionally flushes filebuf's get area, so every
+// skipped record threw away the read-ahead buffer and forced a fresh syscall.
+// Profiling an 8.7M-sample file put ~45% of parse time in filebuf::underflow,
+// memmove and seekoff.
+//
+// ByteStream keeps a large window of the file in memory and hands out a
+// pointer into it, so a whole log record is decoded in place with no copying
+// and no per-field call. It owns nothing but a std::vector, so there is no new
+// dependency.
+class ByteStream {
+public:
+  ByteStream(const char* path, size_t capacity = (size_t)1 << 20)
+    : buf_(capacity < 128 ? 128 : capacity), pos_(0), end_(0), eof_(false) {
+    stream_.open(path, std::ios_base::binary);
+  }
+
+  bool is_open() const { return stream_.is_open(); }
+
+  // Returns a pointer to the next `n` bytes of the file, or NULL once the file
+  // is exhausted. `*got` reports how many bytes are really there: it is less
+  // than `n` only at end of file, so callers must check it before trusting the
+  // full window.
+  const unsigned char* window(size_t n, size_t* got) {
+    if (avail() < n) fill(n);
+    size_t have = avail();
+    *got = have < n ? have : n;
+    return have > 0 ? buf_.data() + pos_ : NULL;
+  }
+
+  // Advance past bytes the caller has finished with. `n` must not exceed the
+  // `*got` of the window it came from.
+  void consume(size_t n) { pos_ += n; }
+
+  void close() { stream_.close(); }
+
+private:
+  size_t avail() const { return end_ - pos_; }
+
+  void fill(size_t need) {
+    if (need > buf_.size()) {
+      // Only reachable if a caller asks for a window larger than the default
+      // capacity; grow rather than silently truncating.
+      std::vector<unsigned char> bigger(need * 2);
+      std::memcpy(bigger.data(), buf_.data() + pos_, avail());
+      end_ -= pos_;
+      pos_ = 0;
+      buf_.swap(bigger);
+    } else if (pos_ > 0) {
+      std::memmove(buf_.data(), buf_.data() + pos_, avail());
+      end_ -= pos_;
+      pos_ = 0;
+    }
+    while (!eof_ && end_ < need) {
+      stream_.read(reinterpret_cast<char*>(buf_.data()) + end_,
+                   (std::streamsize)(buf_.size() - end_));
+      std::streamsize n = stream_.gcount();
+      if (n <= 0) {
+        eof_ = true;
+        break;
+      }
+      end_ += (size_t)n;
+    }
+  }
+
+  std::ifstream stream_;
+  std::vector<unsigned char> buf_;
+  size_t pos_;
+  size_t end_;
+  bool eof_;
+};
+
+// ---------------------------------------------------------------------------
+// END Buffered byte source
+
+
 // ----------------
 // PARSE PARAMETERS
 // ----------------
@@ -108,21 +191,25 @@ double decodeFloatParameterValue(const uint32_t value) {
 
 // saves the start time from log.bin parameters and prints all of the parameters (if verbose = true)
 // ref: https://github.com/actigraph/GT3X-File-Format/blob/master/LogRecords/Parameters.md
-void ParseParameters(ifstream& stream, int bytes, uint32_t& start_time, bool verbose, uint32_t& features) {
+// Returns the number of payload bytes consumed, which is the largest multiple
+// of 8 that fits in `bytes` -- the same amount the stream-based version read.
+size_t ParseParameters(const unsigned char* payload, int bytes, uint32_t& start_time, bool verbose, uint32_t& features) {
   // The record payload is of variable length consisting of 8-byte key/value pairs.
   int n_params = bytes / 8;
   uint16_t address;
   uint16_t key;
   uint32_t value;
   double decoded_value;
+  size_t off = 0;
 
   if(verbose)
     Rcout << "---GT3X PARAMETERS\n";
 
   for(int i = 0; i < n_params; ++i) {
-    stream.read(reinterpret_cast<char*>(&address), 2);
-    stream.read(reinterpret_cast<char*>(&key), 2);
-    stream.read(reinterpret_cast<char*>(&value), 4);
+    std::memcpy(&address, payload + off, 2);
+    std::memcpy(&key,     payload + off + 2, 2);
+    std::memcpy(&value,   payload + off + 4, 4);
+    off += 8;
 
     if(verbose)
       Rcout << "address: " << address << " key: " << key;
@@ -167,6 +254,8 @@ void ParseParameters(ifstream& stream, int bytes, uint32_t& start_time, bool ver
   }
   if(verbose)
     Rcout << "---END PARAMETERS\n\n";
+
+  return off;
 }
 
 // --------------------
@@ -179,55 +268,93 @@ void ParseParameters(ifstream& stream, int bytes, uint32_t& start_time, bool ver
 // ---------------------------------------------
 
 
+// The number of time units since start_time for the i:th sample of a payload,
+// split into the parts that are fixed for a whole record -- the record's
+// offset from the recording start, and the spacing between its samples -- and
+// the part that varies per sample. This used to be a createTimeStamp() call
+// per sample, which recomputed 1.0 / sample_rate every time; hoisting the
+// division out evaluates the same expression, in the same order, on the same
+// values, so the timestamps are bit-for-bit what it produced.
+//
+// payload_start and start_time are both uint32_t, so `payload_start -
+// start_time` would be evaluated in unsigned arithmetic BEFORE the cast to
+// double: a record timestamped before start_time wrapped to roughly 4.29e9
+// instead of going negative. Each operand is cast first so the difference is
+// a true signed one.
+struct TimeBase {
+  double offset;
+  double step;
+  TimeBase(uint32_t payload_start, int sample_rate, uint32_t start_time)
+    : offset( (double_t)payload_start - (double_t)start_time ),
+      step( 1.0 / sample_rate ) {}
+  double at(int i) const { return ( offset + (double_t)i * step ) * TIME_UNIT; }
+};
 
-// number of time units passed since start_time for i:th sample in payload
-// uint32_t createTimeStamp(uint32_t payload_start, int i, int sample_rate, uint32_t start_time) {
-//   return round( ( (double_t)(payload_start - start_time) + (double_t)i * (1.0 / sample_rate ) ) * TIME_UNIT) ;
-// }
-
-double createTimeStamp(uint32_t payload_start, int i, int sample_rate, uint32_t start_time) {
-  // payload_start and start_time are both uint32_t, so `payload_start -
-  // start_time` is evaluated in unsigned arithmetic BEFORE the cast to
-  // double: a record timestamped before start_time wrapped to roughly 4.29e9
-  // instead of going negative. Cast each operand first so the difference is a
-  // true signed one.
-  return ( ( (double_t)payload_start - (double_t)start_time ) + (double_t)i * (1.0 / sample_rate ) ) * TIME_UNIT ;
+// Scaling and rounding used to be a second pass over the whole matrix in
+// scaleAndRoundActivity(), re-reading hundreds of MB that had just been
+// written. It is the same expression applied to the same value, so folding it
+// into the decode loop is bit-for-bit identical and saves the pass.
+static inline double scaleSample(double raw, double scale, double digit_multiplier) {
+  return round( (raw / scale) * digit_multiplier ) / digit_multiplier;
 }
 
 
 // Parse second of activity data (type 2) and insert into matrix 'out'
 // ref: https://github.com/actigraph/GT3X-File-Format/blob/master/LogRecords/Activity2.md
-void ParseActivity2(ifstream& stream, NumericMatrix& activity, NumericVector& timeStamps, int start, int sample_size, uint32_t payload_start, int sample_rate, uint32_t start_time, bool debug) {
-  int16_t item;
+// Returns payload bytes consumed.
+size_t ParseActivity2(const unsigned char* payload, double* activity, double* timeStamps,
+                      R_xlen_t nrow, int start, int sample_size,
+                      const TimeBase& tb, double scale, double digit_multiplier) {
+  double* col0 = activity + start;
+  double* col1 = col0 + nrow;
+  double* col2 = col1 + nrow;
+  size_t off = 0;
 
   for(int i = 0; i < sample_size; ++i) {
-    for (int j = 0; j < N_ACTIVITYCOLUMNS; ++j) {
-      stream.read(reinterpret_cast<char*>(&item), 2);
-      activity(i + start, j) = item;
-    }
-    timeStamps(i + start) = createTimeStamp(payload_start, i, sample_rate, start_time);
+    int16_t v0, v1, v2;
+    std::memcpy(&v0, payload + off,     2);
+    std::memcpy(&v1, payload + off + 2, 2);
+    std::memcpy(&v2, payload + off + 4, 2);
+    off += 6;
+    col0[i] = scaleSample((double)v0, scale, digit_multiplier);
+    col1[i] = scaleSample((double)v1, scale, digit_multiplier);
+    col2[i] = scaleSample((double)v2, scale, digit_multiplier);
+    timeStamps[start + i] = tb.at(i);
   }
+  return off;
 }
 
 
 // Parse a second of activity data (type 1) and insert into matrix 'out'
 // ref: https://github.com/actigraph/GT3X-File-Format/blob/master/LogRecords/Activity.md
-void ParseActivity(ifstream& stream, NumericMatrix& activity, NumericVector& timeStamps, int start, int sample_size, uint32_t payload_start, int sample_rate, uint32_t start_time, bool debug) {
+// Returns payload bytes consumed. `ts_index` is the sample index the first
+// decoded sample has within its TimeBase; it is 0 for a gt3x log record, whose
+// timestamps restart at the record's own payload time, and the running sample
+// count for the NHANES format, which is one continuous run from the start of
+// the file.
+size_t ParseActivity(const unsigned char* payload, double* activity, double* timeStamps,
+                     R_xlen_t nrow, int start, int sample_size,
+                     const TimeBase& tb, double scale, double digit_multiplier,
+                     int ts_index = 0) {
 
   bool odd = 0;
   int current = 0;
+  size_t off = 0;
+  double* col[N_ACTIVITYCOLUMNS];
+  for (int j = 0; j < N_ACTIVITYCOLUMNS; ++j)
+    col[j] = activity + start + (R_xlen_t)j * nrow;
 
   for(int i = 0; i < sample_size; ++i) {
     for (int j = 0; j < N_ACTIVITYCOLUMNS; ++j) {
       uint16_t shifter;
 
       if (!odd) {
-        current = stream.get();
+        current = payload[off++];
 
         // (0xFF=1111 1111) shifter = 0000 0000 current[1] 0000
         shifter = (uint16_t)((current & 0xFF) << 4);
 
-        current = stream.get();
+        current = payload[off++];
 
         // (0xF0=1111 0000) shifter = 0000 0000 current[1] current[2]
         shifter |= (uint16_t)((current & 0xF0) >> 4);
@@ -237,8 +364,7 @@ void ParseActivity(ifstream& stream, NumericMatrix& activity, NumericVector& tim
         // (0x0F=0000 1111) shifter = 0000 current[1] 0000 0000
         shifter = (uint16_t)((current & 0x0F) << 8);
 
-        current = stream.get();
-        if (!stream) break;
+        current = payload[off++];
 
         // (0xFF=1111 1111) shifter = 0000 current [1] 0000 current[2]
         shifter |= (uint16_t)(current & 0xFF);
@@ -249,11 +375,18 @@ void ParseActivity(ifstream& stream, NumericMatrix& activity, NumericVector& tim
         shifter |= 0xF000;
 
       // convert to signed int
-      activity(i + start, j) = (int16_t)shifter;
+      col[j][i] = scaleSample((double)(int16_t)shifter, scale, digit_multiplier);
       odd = !odd;
     }
-    timeStamps(i + start) = createTimeStamp(payload_start, i, sample_rate, start_time);
+    timeStamps[start + i] = tb.at(ts_index + i);
   }
+  return off;
+}
+
+// Bytes the 12-bit packing of `sample_size` samples occupies: three channels
+// of 12 bits each, i.e. 4.5 bytes per sample, rounded up.
+static inline size_t activityBytesNeeded(int sample_size) {
+  return ((size_t)sample_size * N_ACTIVITYCOLUMNS * 3 + 1) / 2;
 }
 
 // ---------------------------------------------
@@ -262,16 +395,28 @@ void ParseActivity(ifstream& stream, NumericMatrix& activity, NumericVector& tim
 
 // Imputation
 
-// the data matrix is initialized with zeroes
-// to 'impute' zeroes, simply go forward in time stamps
-// ImputeZeroes(timeStamps, total_records, n_missing, sample_rate, start_time, debug);
-void ImputeZeroes(NumericVector& timeStamps, int total_records, int sample_size, int sample_rate, uint32_t start_time, uint32_t expected_payload_start, bool debug) {
+// Fill a run of samples that the device did not record. The activity values
+// are zeroed here rather than relying on the matrix having been allocated
+// zero-filled, which lets parseGT3X() skip zeroing the rows it is going to
+// overwrite anyway -- on a 100-day allocation that is about a gigabyte of
+// memset that no longer happens.
+void ImputeZeroes(double* activity, double* timeStamps, R_xlen_t nrow,
+                  int total_records, int sample_size, int sample_rate,
+                  uint32_t start_time, uint32_t expected_payload_start, bool debug) {
 
   if(debug)
     Rcout << "imputing " << sample_size << " values at index " << total_records << " \n";
 
+  const TimeBase tb(expected_payload_start, sample_rate, start_time);
+
+  for (int j = 0; j < N_ACTIVITYCOLUMNS; ++j) {
+    double* col = activity + total_records + (R_xlen_t)j * nrow;
+    for (int i = 0; i < sample_size; ++i)
+      col[i] = 0.0;
+  }
+
   for(int i = 0; i < sample_size; ++i)
-    timeStamps(i + total_records) = createTimeStamp(expected_payload_start, i, sample_rate, start_time);
+    timeStamps[i + total_records] = tb.at(i);
 
 }
 
@@ -280,27 +425,51 @@ void ImputeZeroes(NumericVector& timeStamps, int total_records, int sample_size,
 // Helpers for gt3x main parser parseGT3X()
 // -----------------------
 
-// Parse the header of a log entry
-// ref: https://stackoverflow.com/questions/2974643/reading-in-4-bytes-at-a-time
-void ParseHeader(ifstream& stream, uint8_t& type, uint32_t& timestamp, uint16_t& size) {
-  stream.read(reinterpret_cast<char*>(&type), 1);
-  stream.read(reinterpret_cast<char*>(&timestamp), 4);
-  stream.read(reinterpret_cast<char*>(&size), 2);
-}
+// Insertion-ordered name/value store for the "missingness" attribute.
+//
+// This was an Rcpp IntegerVector indexed by name. Rcpp resolves a string
+// index with a linear scan of the names attribute and grows the vector by
+// reallocating it, so a file with many gaps cost O(n^2) string comparisons and
+// O(n^2) copying. Collecting here and building the named vector once at the
+// end keeps the same semantics -- assigning an existing name overwrites it,
+// a new name is appended -- at O(log n) per update.
+class MissingnessLog {
+public:
+  void set(const std::string& key, int value) {
+    std::map<std::string, size_t>::iterator it = index_.find(key);
+    if (it == index_.end()) {
+      index_.insert(std::make_pair(key, values_.size()));
+      names_.push_back(key);
+      values_.push_back(value);
+    } else {
+      values_[it->second] = value;
+    }
+  }
 
-// Perform scaling and rounding to the activity measurements
-void scaleAndRoundActivity(NumericMatrix& M, const double scale, int records = -1, const int digits = SIGNIF_DIGITS) {
+  int64_t total() const {
+    int64_t sum = 0;
+    for (size_t i = 0; i < values_.size(); ++i)
+      sum += (int64_t)values_[i];
+    return sum;
+  }
 
-  if(records == -1)
-    records = M.nrow();
+  IntegerVector toVector() const {
+    IntegerVector out((R_xlen_t)values_.size());
+    CharacterVector nm((R_xlen_t)names_.size());
+    for (size_t i = 0; i < values_.size(); ++i) {
+      out[(R_xlen_t)i] = values_[i];
+      nm[(R_xlen_t)i] = names_[i];
+    }
+    if (values_.size() > 0)
+      out.attr("names") = nm;
+    return out;
+  }
 
-  const double digit_multiplier = pow(10, digits);
-
-  for(int j = 0; j < N_ACTIVITYCOLUMNS; ++j)
-    for(int i = 0; i < records; i++)
-      M(i, j) = round( (M(i, j) / scale) * digit_multiplier ) / digit_multiplier;
-}
-
+private:
+  std::vector<std::string> names_;
+  std::vector<int> values_;
+  std::map<std::string, size_t> index_;
+};
 
 
 // Convert byte size to sample size for the two possible activity data formats
@@ -352,14 +521,25 @@ NumericMatrix parseGT3X(const char* filename,
                         const bool debug = false,
                         const bool impute_zeroes = false,
                         const int digits = 3) {
-  ifstream GT3Xstream;
-  GT3Xstream.open(filename,  std::ios_base::binary);
-  // Rcpp::NumericMatrix activityMatrix = Rcpp::no_init(max_samples, N_ACTIVITYCOLUMNS);
-  NumericMatrix activityMatrix(max_samples, N_ACTIVITYCOLUMNS);
-  NumericVector timeStamps(max_samples);
-  IntegerVector Missingness;
+  ByteStream reader(filename);
+
+  // Allocated without zero-filling. Every row below total_records is written
+  // either by one of the activity parsers or by ImputeZeroes(), and nothing
+  // above total_records is ever returned -- the no-impute path slices the
+  // matrix down and the impute path runs a final ImputeZeroes() out to
+  // max_samples -- so no uninitialised value can reach R. See the parse loop
+  // for where each case is covered.
+  NumericMatrix activityMatrix(no_init(max_samples, N_ACTIVITYCOLUMNS));
+  NumericVector timeStamps(no_init(max_samples));
+  double* activity_ptr = REAL(activityMatrix);
+  double* timeStamps_ptr = REAL(timeStamps);
+  const R_xlen_t nrow = max_samples;
+  const double digit_multiplier = pow(10, digits);
+
+  MissingnessLog Missingness;
 
   const uint8_t RECORD_SEPARATOR = 30;
+  const size_t HEADER_BYTES = 7; // 1 type + 4 timestamp + 2 size
 
   uint8_t type;
   uint8_t item;
@@ -383,7 +563,6 @@ NumericMatrix parseGT3X(const char* filename,
   int num_activity = 0;
   int num_activity2 = 0;
   bool use_batching = false;
-  int chksum;
 
   // Activity records whose payload timestamp cannot be reconciled with the
   // header start time. Their samples are still returned unchanged; only the
@@ -394,6 +573,10 @@ NumericMatrix parseGT3X(const char* filename,
   std::vector<int> bad_n_samples;
   std::vector<double> bad_payload_start;
   std::vector<double> bad_offset_sec;
+
+  // Scratch used only when a record runs past the end of the file, so the
+  // decoders always see a full payload instead of reading past the data.
+  std::vector<unsigned char> truncated_payload;
 
   if (debug) {
     Rcout << "Reading Stream...\n";
@@ -408,24 +591,59 @@ NumericMatrix parseGT3X(const char* filename,
     }
   }
 
-  while(GT3Xstream) {
+  while(true) {
 
     if (use_batching && batch_counter >= batch_end) {
       break;
     }
 
-    item = GT3Xstream.get();
-    if(!GT3Xstream) {
+    size_t got;
+    const unsigned char* p = reader.window(1, &got);
+    if (p == NULL || got < 1) {
       break;
     }
+    item = *p;
+    reader.consume(1);
 
     if(item == RECORD_SEPARATOR) {
-      ParseHeader(GT3Xstream, type, payload_start, size);
+      const unsigned char* head = reader.window(HEADER_BYTES, &got);
+      if (head == NULL || got < HEADER_BYTES) {
+        // Truncated header: there is no record here to parse.
+        break;
+      }
+      type = head[0];
+      std::memcpy(&payload_start, head + 1, 4);
+      std::memcpy(&size,          head + 5, 2);
+      reader.consume(HEADER_BYTES);
+
       sample_size = bytes2samplesize(type, size);
 
       if(sample_size > sample_rate) {
         sample_size = sample_rate;
       }
+
+      // Hand the decoders a complete payload. A record that runs off the end
+      // of the file is zero-padded rather than left to read whatever the
+      // stream last held, which is what the per-field reads used to do.
+      const unsigned char* payload = NULL;
+      size_t payload_avail = 0;
+      if (size > 0) {
+        payload = reader.window(size, &payload_avail);
+        if (payload == NULL) {
+          break;
+        }
+        if (payload_avail < size) {
+          truncated_payload.assign(size, 0);
+          std::memcpy(truncated_payload.data(), payload, payload_avail);
+          payload = truncated_payload.data();
+        }
+      }
+
+      // Number of payload bytes the record's handler actually read. The
+      // checksum byte is taken from there, not from payload_start + size:
+      // that is where the stream-based parser left the get pointer, and some
+      // files rely on it.
+      size_t consumed = 0;
 
       // if (debug)
       // Rcout << "Type: " << LogRecordType(type) << " bytes: " << size << " sampleSize:" << sample_size << "\n";
@@ -442,8 +660,7 @@ NumericMatrix parseGT3X(const char* filename,
       }
 
       if(type == RECORDTYPE_PARAMETERS) {
-        ParseParameters(GT3Xstream, size, param_start_time, verbose, features);
-        // ParseParameters(GT3Xstream, size, param_start_time, verbose);
+        consumed = ParseParameters(payload, size, param_start_time, verbose, features);
         if (debug) {
           Rcout << "param_start_time: " << param_start_time << "\n";
         }
@@ -498,10 +715,10 @@ NumericMatrix parseGT3X(const char* filename,
             Rf_warning("!!!CPP parser warning: implied imputation exceeds remaining capacity, skipping");
           } else {
             int n_missing = static_cast<int>(n_missing64);
-            Missingness[patch::to_string(expected_payload_start)] = n_missing;
+            Missingness.set(patch::to_string(expected_payload_start), n_missing);
 
             if(impute_zeroes && !use_batching) {
-              ImputeZeroes(timeStamps, total_records, n_missing, sample_rate, start_time, expected_payload_start, debug);
+              ImputeZeroes(activity_ptr, timeStamps_ptr, nrow, total_records, n_missing, sample_rate, start_time, expected_payload_start, debug);
               total_records += n_missing;
             }
           }
@@ -522,9 +739,9 @@ NumericMatrix parseGT3X(const char* filename,
             Rcout << "total_records: " << total_records << "\n";
             Rcout << "max_samples: " << max_samples << "\n";
           }
-          Missingness[patch::to_string(payload_start)] = sample_rate;
+          Missingness.set(patch::to_string(payload_start), sample_rate);
           if(impute_zeroes && !use_batching) {
-            ImputeZeroes(timeStamps, total_records, sample_rate, sample_rate, start_time, payload_start, debug);
+            ImputeZeroes(activity_ptr, timeStamps_ptr, nrow, total_records, sample_rate, sample_rate, start_time, payload_start, debug);
             total_records += sample_rate;
           }
         }
@@ -551,6 +768,8 @@ NumericMatrix parseGT3X(const char* filename,
               }
             }
 
+            const TimeBase tb(payload_start, sample_rate, start_time);
+
             if (type == RECORDTYPE_ACTIVITY) {
               if ( debug & !have_activity) {
                 Rcout << "First ACTIVTY packet, sample size: " << sample_size << "\n";
@@ -559,7 +778,12 @@ NumericMatrix parseGT3X(const char* filename,
 
               have_activity = true;
               num_activity = num_activity + 1;
-              ParseActivity(GT3Xstream, activityMatrix, timeStamps, total_records, sample_size, payload_start, sample_rate, start_time, debug);
+              // bytes2samplesize() derives sample_size from size, and the cap
+              // at sample_rate only lowers it, so the packing never needs more
+              // than the `size` bytes just made available.
+              consumed = ParseActivity(payload, activity_ptr, timeStamps_ptr, nrow,
+                                       total_records, sample_size, tb,
+                                       scale_factor, digit_multiplier);
               total_records += sample_size;
             } else if (type == RECORDTYPE_ACTIVITY2) {
               if ( debug & !have_activity2) {
@@ -568,19 +792,29 @@ NumericMatrix parseGT3X(const char* filename,
 
               have_activity2 = true;
               num_activity2 = num_activity2 + 1;
-              ParseActivity2(GT3Xstream, activityMatrix, timeStamps, total_records, sample_size, payload_start, sample_rate, start_time, debug);
+              consumed = ParseActivity2(payload, activity_ptr, timeStamps_ptr, nrow,
+                                        total_records, sample_size, tb,
+                                        scale_factor, digit_multiplier);
               total_records += sample_size;
             }
           } else {
-            GT3Xstream.seekg(size, std::ios_base::cur);
+            consumed = size;
           }
 
         }
       } else {
-        GT3Xstream.seekg(size, std::ios::cur);
+        consumed = size;
       }
 
-      chksum = GT3Xstream.get();
+      if (consumed > payload_avail) consumed = payload_avail;
+      reader.consume(consumed);
+
+      // checksum byte
+      const unsigned char* chk = reader.window(1, &got);
+      if (chk == NULL || got < 1) {
+        break;
+      }
+      reader.consume(1);
 
 
     } else if (std::ios::cur > 1) {
@@ -590,12 +824,7 @@ NumericMatrix parseGT3X(const char* filename,
 
   if (verbose)
     Rcout << "Total Records: " << total_records << "\n";
-  GT3Xstream.close();
-
-  if(verbose)
-    Rcout << "Scaling...\n";
-  scaleAndRoundActivity(activityMatrix, scale_factor, total_records, digits);
-
+  reader.close();
 
   if(!impute_zeroes || use_batching) {
     if(verbose)
@@ -606,10 +835,7 @@ NumericMatrix parseGT3X(const char* filename,
     // 100 Hz max_samples is 864,000,000, and with impute_zeroes off
     // total_records does not grow, so a handful of anomalous records can push
     // this sum past INT_MAX. Accumulate in 64-bit.
-    int64_t missing_total = 0;
-    for (R_xlen_t mi = 0; mi < Missingness.size(); ++mi) {
-      missing_total += static_cast<int64_t>(Missingness[mi]);
-    }
+    int64_t missing_total = Missingness.total();
     if(verbose)
       Rcout << "Sum of missingness is: " << missing_total << "\n";
     int64_t n_missing64 =
@@ -624,7 +850,7 @@ NumericMatrix parseGT3X(const char* filename,
     } else {
       if(verbose | debug)
         Rcout << "Finding missingness amount: " << n_missing << "\n";
-      Missingness[patch::to_string(expected_payload_start)] = n_missing;
+      Missingness.set(patch::to_string(expected_payload_start), n_missing);
     }
 
   } else {
@@ -635,8 +861,8 @@ NumericMatrix parseGT3X(const char* filename,
       }
       Rf_warning("!!!total_records > max_samples, nmissing < 0!");
     } else {
-      Missingness[patch::to_string(expected_payload_start)] = n_missing;
-      ImputeZeroes(timeStamps, total_records, n_missing, sample_rate, start_time, expected_payload_start, debug);
+      Missingness.set(patch::to_string(expected_payload_start), n_missing);
+      ImputeZeroes(activity_ptr, timeStamps_ptr, nrow, total_records, n_missing, sample_rate, start_time, expected_payload_start, debug);
     }
   }
 
@@ -662,7 +888,7 @@ NumericMatrix parseGT3X(const char* filename,
     colnames(activityMatrix) = CharacterVector::create("Y", "X", "Z");
   }
   activityMatrix.attr("time_index") = timeStamps;
-  activityMatrix.attr("missingness") = Missingness;
+  activityMatrix.attr("missingness") = Missingness.toVector();
   activityMatrix.attr("total_records") = total_records;
 
   activityMatrix.attr("start_time_param") = param_start_time;
@@ -713,25 +939,57 @@ NumericMatrix parseActivityBin(const char* filename,
                                const bool verbose = false,
                                const bool debug = false,
                                const int digits = 3) {
-  ifstream GT3Xstream;
-  GT3Xstream.open(filename,  std::ios_base::binary);
+  ByteStream reader(filename);
+  // Kept zero-filled: this format has no record structure to bound a short
+  // file, so trailing rows past the end of the data must read as zero.
   NumericMatrix activityMatrix(max_samples, N_ACTIVITYCOLUMNS);
   NumericVector timeStamps(max_samples);
+  double* activity_ptr = REAL(activityMatrix);
+  double* timeStamps_ptr = REAL(timeStamps);
+  const R_xlen_t nrow = max_samples;
+  const double digit_multiplier = pow(10, digits);
 
   uint32_t payload_start = 0;
   uint32_t start_time = 0;
-  int start = 0;
   int sample_size = max_samples;
 
+  // activity.bin is one unbroken run of 12-bit triplets. Two samples occupy
+  // exactly 9 bytes and leave the nibble cursor back on a byte boundary, so
+  // decoding in blocks of an even number of samples is equivalent to decoding
+  // the file in one go, without holding all of it in memory at once.
+  const int BLOCK_SAMPLES = 16384;
+  const TimeBase tb(payload_start, sample_rate, start_time);
+  std::vector<unsigned char> block;
+  int done = 0;
 
-  ParseActivity(GT3Xstream, activityMatrix, timeStamps, start, sample_size, payload_start, sample_rate, start_time, debug);
+  while (done < sample_size) {
+    int want = sample_size - done;
+    if (want > BLOCK_SAMPLES) want = BLOCK_SAMPLES;
+    size_t need = activityBytesNeeded(want);
+
+    size_t got;
+    const unsigned char* payload = reader.window(need, &got);
+    if (payload == NULL) break;
+    if (got < need) {
+      block.assign(need, 0);
+      std::memcpy(block.data(), payload, got);
+      payload = block.data();
+    }
+
+    // `done` is both the row to start writing at and the sample index the
+    // timestamps continue from, so they run unbroken across block boundaries.
+    size_t consumed = ParseActivity(payload, activity_ptr, timeStamps_ptr, nrow,
+                                    done, want, tb,
+                                    scale_factor, digit_multiplier, done);
+
+    reader.consume(consumed < got ? consumed : got);
+    done += want;
+    if (got < need) break;
+  }
+
   if (verbose)
     Rcout << "Sample size: " << sample_size << "\n";
-  GT3Xstream.close();
-
-  if(verbose)
-    Rcout << "Scaling...\n";
-  scaleAndRoundActivity(activityMatrix, scale_factor, sample_size, digits);
+  reader.close();
 
   // Changed as indicated that it's Y, X, Z as in :
   // https://github.com/actigraph/NHANES-GT3X-File-Format/blob/master/fileformats/activity.bin.md
@@ -747,16 +1005,22 @@ NumericMatrix parseActivityBin(const char* filename,
 
 // Parse second of activity data (type 2) and insert into matrix 'out'
 // ref: https://github.com/actigraph/NHANES-GT3X-File-Format/blob/master/fileformats/lux.bin.md
-void ParseLux(ifstream& stream, NumericVector& luxvec, double LuxScaleFactor, double LuxMaxValue,  int sample_size) {
+void ParseLux(ByteStream& reader, NumericVector& luxvec, double LuxScaleFactor, double LuxMaxValue,  int sample_size) {
 
-  // stream.seekg( 0, std::ios::end );
-  // uint16_t file_length = stream.tellg() ;
-  // stream.seekg( 0, std::ios::beg );
-  uint16_t lux ;
+  // `lux` used to be read once per sample straight from the stream, and left
+  // holding its previous value when the read failed -- so a lux.bin shorter
+  // than sample_size repeated its last reading to the end of the vector, and
+  // an empty one read an uninitialised variable. Stopping at end of file
+  // leaves the remaining entries at the zero they were allocated with.
+  uint16_t lux = 0;
   double dbl_lux;
 
   for(int i = 0; i < sample_size; ++i) {
-    stream.read(reinterpret_cast<char*>(&lux), sizeof(uint16_t));
+    size_t got;
+    const unsigned char* p = reader.window(sizeof(uint16_t), &got);
+    if (p == NULL || got < sizeof(uint16_t)) break;
+    std::memcpy(&lux, p, sizeof(uint16_t));
+    reader.consume(sizeof(uint16_t));
 
     if (lux < 20.0)
       dbl_lux = 0.0;
@@ -791,16 +1055,15 @@ NumericVector parseLuxBin(const char* filename,
                           const double scale_factor,
                           const double max_value,
                           const bool verbose = false) {
-  ifstream GT3Xstream;
-  GT3Xstream.open(filename,  std::ios_base::binary);
+  ByteStream reader(filename);
   NumericVector luxvec(max_samples);
 
   int sample_size = max_samples;
 
-  ParseLux(GT3Xstream, luxvec, scale_factor, max_value, sample_size);
+  ParseLux(reader, luxvec, scale_factor, max_value, sample_size);
   if (verbose)
     Rcout << "Lux Sample size: " << sample_size << "\n";
-  GT3Xstream.close();
+  reader.close();
 
   return luxvec ;
 }

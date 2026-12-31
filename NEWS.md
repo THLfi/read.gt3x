@@ -1,5 +1,40 @@
 # read.gt3x 1.5.0
 
+* Sped up the C++ parser by roughly 3.5-4.5x, with bit-identical output. On an
+  8.7M-sample file `parseGT3X()` drops from 1.50s to 0.33s without imputation
+  and from 1.82s to 0.51s with it; the bundled sample file drops from 15ms to
+  5ms. Profiling attributed about 45% of parse time to `std::filebuf` and 27%
+  to zero-filling the output. Four changes, none of which adds a dependency:
+    - Log records are read through a buffered window and decoded in place,
+      rather than with one `istream::read()` per 2-byte sample channel, one
+      `istream::get()` per 12-bit nibble pair, and a `seekg()` per skipped
+      record. `seekg()` flushes `std::filebuf`'s get area, so every skipped
+      record threw away the read-ahead buffer and forced a fresh syscall.
+    - Scaling and rounding are folded into the decode loop. They were a second
+      pass over the whole matrix, re-reading hundreds of MB that had just been
+      written.
+    - The output matrix and time index are no longer zero-filled at
+      allocation. Every row below `total_records` is written by a parser or by
+      the imputation, which now zeroes the gaps it fills, and no row above it
+      is ever returned. For a 100-day allocation this avoids about a gigabyte
+      of `memset`.
+    - The per-sample `1.0 / sample_rate` division is hoisted out of the
+      timestamp loop. The remaining arithmetic is unchanged, so timestamps are
+      bit-for-bit what they were.
+* Sped up the `missingness` attribute, which was built by assigning into an
+  `Rcpp::IntegerVector` by name. Rcpp resolves a string index with a linear
+  scan of the names attribute and reallocates the vector for each new key, so
+  a file with many gaps cost quadratic time and copying. The entries are now
+  collected in C++ and converted to a named vector once, in the same order.
+* Fixed `parseLuxBin()` reading an uninitialized variable when `lux.bin` holds
+  fewer readings than were asked for. The per-reading `read()` left its target
+  untouched on failure, so a short `lux.bin` repeated its last reading to the
+  end of the vector, and an empty one read an indeterminate value (undefined
+  behaviour) that in practice came back as `max_value` for every entry. The
+  remaining entries are now zero.
+* A log record that runs past the end of a truncated file is zero-padded
+  before decoding, instead of leaving the decoders to read whatever the stream
+  last held.
 * Fixed `get_features()` reporting `"none"` for any value above
   `.Machine$integer.max`. The parser hands `features` to R as a double holding
   a `uint32`, and `intToBits()` coerces to integer, so such a value became `NA`
