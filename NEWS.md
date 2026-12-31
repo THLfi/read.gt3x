@@ -1,4 +1,4 @@
-# read.gt3x (development version)
+# read.gt3x 1.5.0
 
 * Fixed undefined behaviour in the GT3X parser's imputation path. The gap
   between an activity record's payload timestamp and the expected one was
