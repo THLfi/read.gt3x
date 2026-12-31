@@ -82,6 +82,14 @@ testthat::test_that("rounding is half away from zero, as the spec requires", {
 
   # guard against anyone "simplifying" the parser into base R's rounding
   testthat::expect_false(isTRUE(all.equal(round(k / 256, 3), away_from_zero)))
+
+  # cross-check the literals above against an independent implementation of
+  # the mode the spec names. ncar::Round() is
+  #   sign(x) * trunc(abs(x) * 10^n + 0.5) / 10^n
+  # which is MidpointRounding.AwayFromZero.
+  if (requireNamespace("ncar", quietly = TRUE)) {
+    testthat::expect_equal(got, ncar::Round(k / 256, 3))
+  }
 })
 
 testthat::test_that("negative values also round away from zero", {
@@ -95,6 +103,36 @@ testthat::test_that("negative values also round away from zero", {
   got <- c(res$X[1], res$Y[1], res$Z[1], res$X[2], res$Y[2], res$Z[2])
 
   testthat::expect_equal(got, c(-0.063, -0.313, -0.563, -0.813, -1.063, -1.313))
+
+  if (requireNamespace("ncar", quietly = TRUE)) {
+    testthat::expect_equal(got, ncar::Round(k / 256, 3))
+    # half-to-even would pull these toward zero
+    testthat::expect_false(isTRUE(all.equal(round(k / 256, 3), got)))
+  }
+})
+
+testthat::test_that("the spec's worked examples survive an independent rounder", {
+  # Belt and braces for the two worked examples: rather than trusting the
+  # decimal columns transcribed from the documentation, recompute them from
+  # the spec's own Int16 column with MidpointRounding.AwayFromZero. ncar::Round
+  # is that mode; base R's round() is not.
+  testthat::skip_if_not_installed("ncar")
+
+  # LogRecords/Activity.md, NEO device, 341 LSB/g, in the table's Y,X,Z order
+  activity_int16 <- c(6, 8, -323, 7, 9, -321, 7, 8, -321)
+  testthat::expect_equal(
+    ncar::Round(activity_int16 / 341, 3),
+    c(0.018, 0.023, -0.947, 0.021, 0.026, -0.941, 0.021, 0.023, -0.941))
+
+  # LogRecords/Activity2.md, 256 LSB/g, X,Y,Z. The table prints the Int16 for
+  # 0x42 0x01 as 332, but little-endian 0x0142 is 322, and only 322 gives the
+  # 1.258 printed beside it -- see the upstream report in pygt3x-comparison.md.
+  activity2_int16 <- c(0, 0, 0, 48, -52, 322)
+  testthat::expect_equal(
+    ncar::Round(activity2_int16 / 256, 3),
+    c(0.000, 0.000, 0.000, 0.188, -0.203, 1.258))
+  testthat::expect_false(
+    isTRUE(all.equal(ncar::Round(332 / 256, 3), 1.258)))
 })
 
 testthat::test_that("stray zero bytes between records are skipped", {
@@ -177,4 +215,58 @@ testthat::test_that("a record with a bad checksum does not desynchronise the str
   # the record after the corrupted one is still decoded correctly
   testthat::expect_equal(res$X[5:6], c(0.004, 0.016))   # 1/256, 4/256 to 3 dp
   testthat::expect_equal(as.numeric(res$time[5]), T0 + 2)
+})
+
+testthat::test_that("flag_idle_sleep cannot tell a dropped record from idle sleep", {
+  # read.gt3x does not read the EVENT (type 3) records that mark idle sleep
+  # mode -- README.md, log record type 3: payload 0x08 on entry and 0x09 on
+  # exit. flag_idle_sleep instead reports rows whose three axes are all zero,
+  # which is every imputed row, whatever caused the gap.
+  #
+  # This test pins that behaviour so a future change that does read the EVENT
+  # records has to update it deliberately. The file below contains NO idle
+  # sleep event at all: second 1 is simply absent, as when a record is dropped
+  # or fails to parse.
+  recs <- list(
+    gt3x_record(26, T0,      pack_activity2(c(10, 20, 300, 11, 21, 301))),
+    gt3x_record(26, T0 + 2L, pack_activity2(c(12, 22, 302, 13, 23, 303))))
+  path <- write_gt3x_dir(recs, sample_rate = 2L, start_unix = T0,
+                         scale = 256.0, n_seconds = 3L)
+
+  imputed <- suppressWarnings(read.gt3x(path, asDataFrame = TRUE,
+                                        imputeZeroes = TRUE,
+                                        flag_idle_sleep = TRUE, verbose = FALSE))
+  testthat::expect_equal(nrow(imputed), 6L)
+  # the dropped second is reported as idle sleep even though nothing in the
+  # file says the device slept
+  testthat::expect_equal(which(imputed$idle), c(3L, 4L))
+
+  # and without imputation there is nothing to flag: the gap is silent, the
+  # timestamps simply jump
+  dropped <- suppressWarnings(read.gt3x(path, asDataFrame = TRUE,
+                                        imputeZeroes = FALSE,
+                                        flag_idle_sleep = TRUE, verbose = FALSE))
+  testthat::expect_equal(nrow(dropped), 4L)
+  testthat::expect_true(all(!dropped$idle))
+  testthat::expect_equal(as.numeric(dropped$time) - T0, c(0, 0.5, 2, 2.5))
+})
+
+testthat::test_that("imputed idle sleep rows are zeros, not the last sample", {
+  # ActiLife and pygt3x hold the last sample before sleep onset through the
+  # gap; read.gt3x writes zeros. Neither is wrong by the standard -- the
+  # format documentation says nothing about what a reader should put in the
+  # gap -- but the two give different numbers, so pin ours.
+  recs <- list(
+    gt3x_record(26, T0,      pack_activity2(c(10, 20, 300, 11, 21, 301))),
+    gt3x_record(26, T0 + 2L, pack_activity2(c(12, 22, 302, 13, 23, 303))))
+  path <- write_gt3x_dir(recs, sample_rate = 2L, start_unix = T0,
+                         scale = 256.0, n_seconds = 3L)
+
+  res <- suppressWarnings(read.gt3x(path, asDataFrame = TRUE,
+                                    imputeZeroes = TRUE, verbose = FALSE))
+  testthat::expect_equal(res$X[3:4], c(0, 0))
+  testthat::expect_equal(res$Y[3:4], c(0, 0))
+  testthat::expect_equal(res$Z[3:4], c(0, 0))
+  # the sample before the gap, which a last-value fill would have repeated
+  testthat::expect_equal(res$Z[2], 1.176)
 })

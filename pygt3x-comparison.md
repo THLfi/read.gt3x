@@ -52,24 +52,117 @@ Locked in by `test-spec-conformance.R`.
 
 ### 2. Idle sleep mode — the largest practical difference
 
-When the device enters idle sleep mode it stops recording. The two readers
-fill the gap differently:
+When the device enters idle sleep mode (ISM) it stops recording. The format
+documentation (README.md, log record type 3) says the device writes an EVENT
+record with payload `0x08` on entry and `0x09` on exit. It says nothing about
+what a reader should put in the resulting gap.
 
-- **pygt3x** repeats the last observed sample and flags it `IdleSleepMode = True`.
-- **read.gt3x** writes zeros (`imputeZeroes = TRUE`) or omits the gap entirely
-  (`imputeZeroes = FALSE`). It does not read the EVENT records (`0x08` enter,
-  `0x09` leave) that delimit idle sleep mode at all.
+The two readers fill it differently:
 
-This is not a corner case. On the package's own bundled sample file, **182,200
-of pygt3x's 215,200 rows (85%) are idle-sleep fill**; on `bad.gt3x` it is
-21.5M of 29.9M (72%).
+- **pygt3x** reads those EVENT records, holds the last sample observed before
+  sleep onset through the whole window, and reports an `IdleSleepMode` column.
+- **read.gt3x** does not read the EVENT records at all. It writes zeros
+  (`imputeZeroes = TRUE`) or omits the gap (`imputeZeroes = FALSE`), and
+  `flag_idle_sleep = TRUE` reports rows whose three axes are *all zero*.
 
-Neither choice is obviously right — zeros are honest about "no data", repeated
-values are a defensible hold — but a user comparing the two readers will see
-large differences, and `read.gt3x` currently gives no way to tell an imputed
-zero in an idle-sleep window apart from a genuine zero reading. *Suggested
-follow-up: parse the `0x08`/`0x09` EVENT records and expose the idle-sleep
-intervals as an attribute, mirroring `bad_time_records`.*
+This is not a corner case. On the package's own bundled sample file,
+**182,200 of pygt3x's 215,200 rows (85%) are idle-sleep fill**; on
+`bad.gt3x` it is 21.5M of 29.9M (72%).
+
+#### What was measured
+
+Bundled file `TAS1H30182785_2019-09-17.gt3x`, read.gt3x with
+`imputeZeroes = TRUE, flag_idle_sleep = TRUE` against pygt3x's
+`IdleSleepMode`, joined on timestamp:
+
+| | pygt3x `False` | pygt3x `True` |
+|---|---:|---:|
+| **read.gt3x `idle = FALSE`** | 33,000 | 0 |
+| **read.gt3x `idle = TRUE`** | 0 | 182,200 |
+
+**The two masks agree on 215,200 of 215,200 shared timestamps (100.0000%).**
+read.gt3x carries a further 25,300 rows past the end of pygt3x's span, all of
+them flagged idle; pygt3x has no timestamp read.gt3x lacks. Not one of the
+33,000 genuinely recorded samples in this file has all three axes zero, so the
+heuristic produces no false positives here.
+
+The *values* in those windows, however, share nothing:
+
+| | read.gt3x | pygt3x |
+|---|---|---|
+| rows that are exactly `(0, 0, 0)` | 182,200 / 182,200 | 0 / 182,200 |
+| vector magnitude | 0 | min 0.974, median 1.016, max 1.024 |
+| distinct XYZ triples | 1 | 5 (one per sleep episode) |
+
+On the 33,000 recorded rows the two readers differ by at most 5.0e-04, which
+is just the `digits = 3` rounding.
+
+#### Is it actually an issue?
+
+**Partly — but not where the 85% headline points.** The detection is right on
+this file; the problems are provenance, the fill values, and availability.
+
+**(a) Provenance — the real defect.** `flag_idle_sleep` infers idle sleep from
+the output it just produced rather than reading what the file says. It
+therefore marks *any* imputed gap as idle sleep, whatever caused it. A
+synthetic file containing no idle-sleep event anywhere, with a single dropped
+second, is reported as idle sleep:
+
+```
+                 time     X     Y     Z  idle
+1 2019-01-01 00:00:00 0.039 0.078 1.172 FALSE
+2 2019-01-01 00:00:00 0.043 0.082 1.176 FALSE
+3 2019-01-01 00:00:01 0.000 0.000 0.000  TRUE   <- dropped record, not sleep
+4 2019-01-01 00:00:01 0.000 0.000 0.000  TRUE   <- dropped record, not sleep
+5 2019-01-01 00:00:02 0.047 0.086 1.180 FALSE
+6 2019-01-01 00:00:02 0.051 0.090 1.184 FALSE
+```
+
+The two causes mean opposite things — a sleeping device is working as
+configured, a dropped record is data loss — and they are conflated exactly
+on the damaged files where the distinction matters most. On `bad.gt3x`, which
+has 78 records pygt3x rejects on checksum and 7 records with unreconcilable
+timestamps, every corruption-induced gap is currently indistinguishable from
+sleep.
+
+The 100% agreement above is therefore a statement about a clean file, not a
+guarantee. It holds because that file's only gaps *are* sleep.
+
+**(b) Fill values.** Zeros and a last-value hold are both defensible, and the
+standard endorses neither, so this is not a conformance failure. It is still a
+reproducibility problem: anyone moving between the two readers, or comparing
+either to ActiLife, sees different numbers over most of the recording. The
+practical effect is concentrated in methods that use the magnitude or
+orientation of the raw vector rather than its variability — auto-calibration
+routines, which see a physically impossible 0 g rather than a plausible 1 g,
+and angle-based sleep/posture algorithms, for which a zero vector has no
+defined orientation. Methods keyed on variance (count-based non-wear, for
+instance) see zero variance either way and should be unaffected. *That last
+paragraph is reasoning from how the fills differ, not measurement — the
+downstream effect was not quantified here.*
+
+**(c) Availability.** The flag only exists when `imputeZeroes = TRUE`. With
+`imputeZeroes = FALSE` nothing is flagged and the gap is silent: the timestamps
+simply jump, with no record that anything was missing.
+
+#### Verdict
+
+Worth fixing, and the fix is small: read the `0x08`/`0x09` EVENT records and
+report the intervals they delimit, rather than inferring them. That would
+separate sleep from data loss, work with `imputeZeroes = FALSE`, and leave the
+choice of fill to the user. Changing the fill itself to match ActiLife is a
+louder change and should be opt-in if it happens at all; the current zeros are
+at least honest about being imputed.
+
+*Suggested follow-up: parse the `0x08`/`0x09` EVENT records and expose the
+idle-sleep intervals as an attribute, mirroring `bad_time_records`. Keep
+`flag_idle_sleep` working as it does today for backward compatibility, but
+derive it from the events when they are present.*
+
+The current behaviour is now pinned by two tests
+(`flag_idle_sleep cannot tell a dropped record from idle sleep` and
+`imputed idle sleep rows are zeros, not the last sample`) so that a change to
+it has to be deliberate.
 
 ### 3. Checksums are not verified
 
@@ -166,19 +259,33 @@ look like it carries more precision. `read.gt3x` exposes the same thing via
 exactly on every clean case tested. The default `digits = 3` is what the spec
 prescribes.
 
+Past about seven significant digits the comparison reverses: pygt3x's
+`to_pandas()` casts to float32, so `read.gt3x` at a high `digits` carries more
+precision than pygt3x does, not less.
+
+For anyone reproducing the spec's rounding in R, `ncar::Round()` is
+`sign(x) * trunc(abs(x) * 10^n + 0.5) / 10^n`, which is exactly
+`MidpointRounding.AwayFromZero`. Base R's `round()` is half-to-even and gives
+a different answer on every exact midpoint.
+
 ## Tests added
 
-`tests/testthat/test-spec-conformance.R` (27 assertions) pins `read.gt3x` to
+`tests/testthat/test-spec-conformance.R` (42 assertions) pins `read.gt3x` to
 the specification rather than to its own past output:
 
 - the Activity.md worked example, as Int16 and scaled
 - the Activity2.md worked example
 - half-away-from-zero rounding, positive and negative, with an explicit guard
   against anyone replacing it with base R's `round()`
+- the same rounding cross-checked against `ncar::Round()`, an independent
+  implementation of `MidpointRounding.AwayFromZero`, so the expected decimals
+  are recomputed rather than transcribed from the documentation by hand
+  (`ncar` is in `Suggests`; those checks are skipped when it is absent)
 - stray zero bytes between records
 - an odd sample count leaving the trailing nibble unused
 - timestamps following the record header and sample rate
 - a corrupted checksum not desynchronising the stream
+- the two idle-sleep behaviours described above
 
 The helper `tests/testthat/helper-gt3x-synthetic.R` builds `.gt3x` directories
 record by record, so these need no network and no zip utility.
@@ -186,5 +293,14 @@ record by record, so these need no network and no zip utility.
 ## Note on the spec itself
 
 The Activity2.md example table lists the Int16 value of `0x42 0x01` as **332**;
-it is **322**, and only 322 reproduces the 1.258 the same row gives. Worth an
-upstream issue against GT3X-File-Format.
+it is **322**, and only 322 reproduces the 1.258 the same row gives.
+
+Filed upstream as [actigraph/GT3X-File-Format#30](https://github.com/actigraph/GT3X-File-Format/pull/30).
+
+## Reported upstream
+
+- [actigraph/GT3X-File-Format#30](https://github.com/actigraph/GT3X-File-Format/pull/30)
+  — the Activity2 Int16 typo above.
+- [actigraph/pygt3x#57](https://github.com/actigraph/pygt3x/issues/57)
+  — `ValueError` on every odd sample count, including on the spec's own
+  Activity.md worked example, with a suggested one-line fix.
