@@ -24,3 +24,4 @@
 ^\.positai$
 ^\.claude$
 ^revdep$
+^pygt3x-comparison\.md$
