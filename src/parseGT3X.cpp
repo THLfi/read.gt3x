@@ -5,6 +5,7 @@
 #include <string>
 #include <sstream>
 #include <cfloat>
+#include <cstdint>
 
 using namespace Rcpp;
 using namespace std;
@@ -361,7 +362,7 @@ NumericMatrix parseGT3X(const char* filename,
   uint32_t param_start_time;
   uint32_t features;
   uint32_t expected_payload_start = start_time;
-  int payload_timediff;
+  int64_t payload_timediff;
   int total_records = 0;
   int sample_size;
   bool have_activity = false;
@@ -428,16 +429,52 @@ NumericMatrix parseGT3X(const char* filename,
 
       else if( (type == RECORDTYPE_ACTIVITY) | (type == RECORDTYPE_ACTIVITY2) ) {
 
-        payload_timediff = (int)(payload_start - expected_payload_start);
+        // Both operands are uint32_t, so computing this in unsigned (or
+        // casting the unsigned difference to int) turns a payload timestamp
+        // that runs BACKWARDS into a large positive difference rather than a
+        // negative one: 1564303047 - 4293852926 wraps to 1565417417. Subtract
+        // in signed 64-bit so a backwards timestamp stays negative and is
+        // recognised as corrupt instead of driving a bogus imputation.
+        payload_timediff =
+          static_cast<int64_t>(payload_start) -
+          static_cast<int64_t>(expected_payload_start);
+
+        if(payload_timediff < 0) {
+          if (verbose | debug) {
+            Rcout << "!!!CPP parser warning: payload timestamp runs backwards"
+                  << ", payload_start:" << payload_start
+                  << " expected_payload_start:" << expected_payload_start
+                  << " payload_timediff:" << payload_timediff << "\n";
+          }
+          Rf_warning("!!!CPP parser warning: payload timestamp runs backwards, no imputation");
+        }
 
         if(payload_timediff > 0) {
-          int n_missing = payload_timediff*sample_rate;
-          if (n_missing < 0) {
+          // payload_timediff comes straight from the file's payload timestamp,
+          // so a corrupt or out-of-order record can make it arbitrarily large.
+          // Multiplying in int then inspecting the result for a negative value
+          // is both undefined behaviour (signed overflow) and an incomplete
+          // test, since a wrapped product can land back on a positive value.
+          // Compute in 64-bit and compare against the room actually left in
+          // the pre-allocated matrix instead.
+          int64_t n_missing64 =
+            payload_timediff * static_cast<int64_t>(sample_rate);
+          int64_t capacity =
+            static_cast<int64_t>(max_samples) - static_cast<int64_t>(total_records);
+
+          if (n_missing64 > capacity) {
             if (verbose | debug) {
-              Rcout << "!!!CPP parser warning: likely integer overflow for imputation, n_missing:" << n_missing << "\n";
+              Rcout << "!!!CPP parser warning: likely integer overflow for imputation"
+                    << ", n_missing:" << n_missing64
+                    << " payload_start:" << payload_start
+                    << " expected_payload_start:" << expected_payload_start
+                    << " payload_timediff:" << payload_timediff
+                    << " sample_rate:" << sample_rate
+                    << " capacity:" << capacity << "\n";
             }
             Rf_warning("!!!CPP parser warning: likely integer overflow for imputation");
           } else {
+            int n_missing = static_cast<int>(n_missing64);
             Missingness[patch::to_string(expected_payload_start)] = n_missing;
 
             if(impute_zeroes && !use_batching) {
