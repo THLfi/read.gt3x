@@ -185,7 +185,12 @@ void ParseParameters(ifstream& stream, int bytes, uint32_t& start_time, bool ver
 // }
 
 double createTimeStamp(uint32_t payload_start, int i, int sample_rate, uint32_t start_time) {
-  return ( (double_t)(payload_start - start_time) + (double_t)i * (1.0 / sample_rate ) ) * TIME_UNIT ;
+  // payload_start and start_time are both uint32_t, so `payload_start -
+  // start_time` is evaluated in unsigned arithmetic BEFORE the cast to
+  // double: a record timestamped before start_time wrapped to roughly 4.29e9
+  // instead of going negative. Cast each operand first so the difference is a
+  // true signed one.
+  return ( ( (double_t)payload_start - (double_t)start_time ) + (double_t)i * (1.0 / sample_rate ) ) * TIME_UNIT ;
 }
 
 
@@ -464,7 +469,7 @@ NumericMatrix parseGT3X(const char* filename,
 
           if (n_missing64 > capacity) {
             if (verbose | debug) {
-              Rcout << "!!!CPP parser warning: likely integer overflow for imputation"
+              Rcout << "!!!CPP parser warning: implied imputation exceeds remaining capacity"
                     << ", n_missing:" << n_missing64
                     << " payload_start:" << payload_start
                     << " expected_payload_start:" << expected_payload_start
@@ -472,7 +477,7 @@ NumericMatrix parseGT3X(const char* filename,
                     << " sample_rate:" << sample_rate
                     << " capacity:" << capacity << "\n";
             }
-            Rf_warning("!!!CPP parser warning: likely integer overflow for imputation");
+            Rf_warning("!!!CPP parser warning: implied imputation exceeds remaining capacity, skipping");
           } else {
             int n_missing = static_cast<int>(n_missing64);
             Missingness[patch::to_string(expected_payload_start)] = n_missing;

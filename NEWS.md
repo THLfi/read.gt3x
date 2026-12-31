@@ -10,6 +10,11 @@
   backwards timestamp is recognised and warned about rather than silently
   skipped, and the implied number of imputed samples is checked in 64-bit
   against the space actually left in the output matrix.
+* Fixed the same unsigned-subtraction bug in `createTimeStamp()`, where
+  `(double_t)(payload_start - start_time)` was evaluated in unsigned `uint32_t`
+  arithmetic before the cast to `double`, so a record timestamped before
+  `start_time` produced a timestamp around 4.29e9 instead of a negative
+  offset. Each operand is now cast before subtracting.
 * The parser warnings for these cases now report `payload_start`,
   `expected_payload_start`, `payload_timediff`, `sample_rate` and the
   remaining capacity, instead of only a post-overflow `n_missing`.
