@@ -6,6 +6,7 @@
 #include <sstream>
 #include <cfloat>
 #include <cstdint>
+#include <vector>
 
 using namespace Rcpp;
 using namespace std;
@@ -377,6 +378,16 @@ NumericMatrix parseGT3X(const char* filename,
   bool use_batching = false;
   int chksum;
 
+  // Activity records whose payload timestamp cannot be reconciled with the
+  // header start time. Their samples are still returned unchanged; only the
+  // time_index entries derived from them are untrustworthy. Reported via the
+  // "bad_time_records" attribute so callers can check without the data or its
+  // dimensions changing.
+  std::vector<int> bad_row_start;
+  std::vector<int> bad_n_samples;
+  std::vector<double> bad_payload_start;
+  std::vector<double> bad_offset_sec;
+
   if (debug) {
     Rcout << "Reading Stream...\n";
   }
@@ -516,6 +527,23 @@ NumericMatrix parseGT3X(const char* filename,
           ++batch_counter;
           if (!use_batching || batch_counter >= batch_begin) {
 
+            // A payload timestamp before start_time, or further past it than
+            // the whole recording could possibly run, means the record's
+            // timestamp is corrupt. Note the rows it is about to fill.
+            {
+              int64_t offset_sec =
+                static_cast<int64_t>(payload_start) - static_cast<int64_t>(start_time);
+              int64_t max_offset = sample_rate > 0
+                ? static_cast<int64_t>(max_samples) / static_cast<int64_t>(sample_rate)
+                : static_cast<int64_t>(max_samples);
+              if (offset_sec < 0 || offset_sec > max_offset) {
+                bad_row_start.push_back(total_records + 1); // 1-based, for R
+                bad_n_samples.push_back(sample_size);
+                bad_payload_start.push_back(static_cast<double>(payload_start));
+                bad_offset_sec.push_back(static_cast<double>(offset_sec));
+              }
+            }
+
             if (type == RECORDTYPE_ACTIVITY) {
               if ( debug & !have_activity) {
                 Rcout << "First ACTIVTY packet, sample size: " << sample_size << "\n";
@@ -624,6 +652,12 @@ NumericMatrix parseGT3X(const char* filename,
   activityMatrix.attr("start_time_info") = start_time;
   activityMatrix.attr("sample_rate") = sample_rate;
   activityMatrix.attr("impute_zeroes") = impute_zeroes;
+  activityMatrix.attr("bad_time_records") = DataFrame::create(
+    _["row_start"] = wrap(bad_row_start),
+    _["n_samples"] = wrap(bad_n_samples),
+    _["payload_start"] = wrap(bad_payload_start),
+    _["offset_seconds"] = wrap(bad_offset_sec),
+    _["stringsAsFactors"] = false);
 
 
   if(verbose)

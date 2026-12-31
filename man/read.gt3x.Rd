@@ -51,6 +51,17 @@ attributes:
 \item \code{time_zone} : Time zone from info file
 \item \code{missingness} : Named integer vector. Names are \code{POSIXct}
 timestamps and values are the number of missing values.
+\item \code{bad_time_records} : \code{data.frame} of activity records
+whose payload timestamp could not be reconciled with the header start
+time, either preceding it or lying further past it than the whole
+recording could run. Such a record's samples are returned unchanged, but
+the \code{time_index} entries derived from its timestamp are not
+trustworthy. Columns: \code{row_start} (first affected row, 1-based),
+\code{n_samples} (number of affected rows), \code{payload_start} (the
+record's raw timestamp) and \code{offset_seconds} (its offset from the
+header start time). A file with no such records gives a 0-row
+\code{data.frame}, so \code{nrow(attr(x, "bad_time_records")) > 0} is a
+sufficient check.
 }
 }
 \description{

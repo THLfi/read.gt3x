@@ -15,6 +15,13 @@
   arithmetic before the cast to `double`, so a record timestamped before
   `start_time` produced a timestamp around 4.29e9 instead of a negative
   offset. Each operand is now cast before subtracting.
+* Added a `bad_time_records` attribute to the object returned by
+  `read.gt3x()`, listing activity records whose payload timestamp cannot be
+  reconciled with the header start time, with the rows each one fills. The
+  returned data and its dimensions are unchanged; this is additive metadata,
+  so `nrow(attr(x, "bad_time_records")) > 0` can be checked without affecting
+  anything downstream. For the `bad.gt3x` test fixture it identifies rows 1-7,
+  whose timestamps sit 86.5 years past the start of the recording.
 * The parser warnings for these cases now report `payload_start`,
   `expected_payload_start`, `payload_timediff`, `sample_rate` and the
   remaining capacity, instead of only a post-overflow `n_missing`.
