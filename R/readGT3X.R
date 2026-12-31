@@ -371,7 +371,6 @@ as.data.frame.activity <- function(x, ..., verbose = FALSE,
   # datetime parsing currently different for old and new formats
   # divider <- if (all_attributes[["old_version"]]) sample_rate else 100
   class(x) <- "matrix"
-  # x <- activityAsDataFrame(x, time_index, start_time, divider)
   x = as.data.frame(x)
   x$time = start_time + time_index/divider;
   x = x[, c("time", setdiff(colnames(x), "time"))]
@@ -550,11 +549,20 @@ get_features = function(features) {
   }
   feat <- c("heart rate monitor", "data summary", "sleep mode", "proximity tagging",
             "epoch data", "no raw data")
-  features <- as.integer(intToBits(features))[seq_along(feat)] > 0
-  if (!any(features)) {
-    features <- "none"
-  } else {
-    features <- paste(feat[features], collapse = ",")
+  features <- suppressWarnings(as.numeric(features))
+  if (length(features) != 1L || is.na(features)) {
+    return(NA_character_)
   }
-  features
+  # Read the low bits with floor division instead of intToBits(), which
+  # coerces its argument to integer. The parser hands `features` to R as a
+  # double holding a uint32, so any value above .Machine$integer.max became NA
+  # and every feature was silently reported as "none". Floor division and
+  # modulo reproduce the same bits for the whole uint32 range, and for a
+  # negative integer they reproduce its two's complement bits.
+  bits <- ((features %/% 2^(seq_along(feat) - 1L)) %% 2) > 0
+  if (!any(bits)) {
+    "none"
+  } else {
+    paste(feat[bits], collapse = ",")
+  }
 }
