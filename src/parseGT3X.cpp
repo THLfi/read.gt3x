@@ -365,8 +365,15 @@ NumericMatrix parseGT3X(const char* filename,
   uint8_t item;
   uint16_t size;
   uint32_t payload_start;
-  uint32_t param_start_time;
-  uint32_t features;
+  // ParseParameters() assigns these only when the PARAMETERS record carries
+  // key 12 (start time) and key 2 (features) at address 1. A file whose
+  // PARAMETERS record lacks a key, or that has no PARAMETERS record at all,
+  // previously left them indeterminate and read them anyway: undefined
+  // behaviour, and for param_start_time a garbage value that went straight
+  // into expected_payload_start. Fall back to the header start time, which is
+  // what expected_payload_start already defaults to, and to no features.
+  uint32_t param_start_time = start_time;
+  uint32_t features = 0;
   uint32_t expected_payload_start = start_time;
   int64_t payload_timediff;
   int total_records = 0;
@@ -595,9 +602,20 @@ NumericMatrix parseGT3X(const char* filename,
       Rcout << "Removing excess rows \n";
     activityMatrix =  activityMatrix(Range(0, total_records - 1), Range(0, N_ACTIVITYCOLUMNS - 1));
     timeStamps = timeStamps[Range(0, total_records - 1)];
+    // sum() over an IntegerVector returns int. With the 100-day fallback at
+    // 100 Hz max_samples is 864,000,000, and with impute_zeroes off
+    // total_records does not grow, so a handful of anomalous records can push
+    // this sum past INT_MAX. Accumulate in 64-bit.
+    int64_t missing_total = 0;
+    for (R_xlen_t mi = 0; mi < Missingness.size(); ++mi) {
+      missing_total += static_cast<int64_t>(Missingness[mi]);
+    }
     if(verbose)
-      Rcout << "Sum of missingness is: " << sum(Missingness) << "\n";
-    int n_missing = max_samples - (total_records + sum(Missingness));
+      Rcout << "Sum of missingness is: " << missing_total << "\n";
+    int64_t n_missing64 =
+      static_cast<int64_t>(max_samples) -
+      (static_cast<int64_t>(total_records) + missing_total);
+    int n_missing = n_missing64 < 0 ? -1 : static_cast<int>(n_missing64);
     if (n_missing < 0) {
       if (verbose | debug) {
         Rcout << "!!!n_missing values less than zero, skipping" << "\n";

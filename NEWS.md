@@ -1,5 +1,23 @@
 # read.gt3x 1.5.0
 
+* Fixed `get_features()` reporting `"none"` for any value above
+  `.Machine$integer.max`. The parser hands `features` to R as a double holding
+  a `uint32`, and `intToBits()` coerces to integer, so such a value became `NA`
+  (with a coercion warning) and every feature was dropped. The bits are now
+  read with floor division, which covers the whole `uint32` range. Unusable
+  input now returns `NA_character_` rather than `"none"`.
+* Fixed two uninitialized reads in the C++ parser. `features` and
+  `param_start_time` were only assigned when the file's PARAMETERS record
+  carried key 2 and key 12; a file missing either read an indeterminate value
+  (undefined behaviour), and for `param_start_time` that value went straight
+  into `expected_payload_start`. They now fall back to no features and to the
+  header start time.
+* Fixed a further `int` overflow: the trailing missingness total was summed
+  with `sum()` over an `IntegerVector`, which returns `int` and can exceed
+  `INT_MAX` for long recordings. It is now accumulated in 64-bit.
+* Removed the unused `activityAsDataFrame()` C++ routine. Its only caller had
+  been commented out, it was not exported, and it had no test coverage, but it
+  was still compiled and registered as a native routine.
 * Fixed undefined behaviour in the GT3X parser's imputation path. The gap
   between an activity record's payload timestamp and the expected one was
   computed as `(int)(payload_start - expected_payload_start)`. Both operands
